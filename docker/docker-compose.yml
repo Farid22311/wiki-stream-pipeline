@@ -1,0 +1,30 @@
+services:
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:latest   # pin after first run (rpk version)
+    container_name: redpanda
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=1G
+      # internal = other containers, external = scripts on the Windows host
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+    ports:
+      - "19092:19092"
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+
+  console:
+    image: docker.redpanda.com/redpandadata/console:latest   # pin after first run
+    container_name: redpanda-console
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+    ports:
+      - "8085:8080"   # 8085 because Airflow already uses 8080
+    depends_on:
+      - redpanda
+
+volumes:
+  redpanda_data:
