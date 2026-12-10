@@ -1,3 +1,7 @@
+# Own project name: both repos keep compose in a docker/ folder, and the default
+# project name (the folder name) would otherwise make them collide.
+name: wiki-stream
+
 services:
   redpanda:
     image: docker.redpanda.com/redpandadata/redpanda:v26.3.2
