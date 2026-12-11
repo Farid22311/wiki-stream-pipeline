@@ -11,10 +11,22 @@ Streaming data pipeline on the live Wikimedia edit stream: a Kafka-compatible br
 - [ ] Spark Structured Streaming aggregations
 - [ ] Dashboard, tests, CI
 
-## Architecture (so far)
-```
-Wikimedia EventStreams (SSE) --> producer/producer.py --> Redpanda topic wiki-edits (3 partitions) --> consumer/consumer.py (container wiki-consumer, group pg-writer) --> Postgres table wiki_edits
-                                                                                                     \--> bad events --> topic wiki-edits-dlq
+## Architecture
+
+```mermaid
+flowchart LR
+    src["Wikimedia EventStreams<br/>(Server-Sent Events)"]
+    prod["producer/producer.py<br/>key = wiki:title"]
+    topic[("Redpanda topic<br/>wiki-edits<br/>3 partitions")]
+    cons["consumer/consumer.py<br/>container wiki-consumer<br/>group pg-writer"]
+    pg[("Postgres<br/>table wiki_edits")]
+    dlq[("Redpanda topic<br/>wiki-edits-dlq")]
+
+    src -->|live events| prod
+    prod -->|idempotent producer| topic
+    topic --> cons
+    cons -->|"insert ON CONFLICT DO NOTHING,<br/>then commit offsets"| pg
+    cons -.->|unparseable events| dlq
 ```
 
 ## Data source
