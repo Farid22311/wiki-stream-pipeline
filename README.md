@@ -6,13 +6,14 @@ Streaming data pipeline on the live Wikimedia edit stream: a Kafka-compatible br
 - [x] Day 1: Redpanda broker and console via Docker Compose (images pinned)
 - [x] Days 2-3: stream preview and Kafka producer
 - [x] Day 4: consumer groups and offsets (consumer/consumer_preview.py), Postgres service added
-- [ ] Consumer into Postgres (idempotent upserts)
+- [x] Day 5: consumer into Postgres, idempotent (`consumer/consumer.py`, table `wiki_edits`)
+- [ ] Dead-letter topic and consumer in a container
 - [ ] Spark Structured Streaming aggregations
 - [ ] Dashboard, tests, CI
 
 ## Architecture (so far)
 ```
-Wikimedia EventStreams (SSE) --> producer/producer.py --> Redpanda topic wiki-edits (3 partitions) --> consumer group --> Postgres (next)
+Wikimedia EventStreams (SSE) --> producer/producer.py --> Redpanda topic wiki-edits (3 partitions) --> consumer/consumer.py (group pg-writer) --> Postgres table wiki_edits
 ```
 
 ## Data source
@@ -34,6 +35,10 @@ Wikimedia EventStreams (SSE) --> producer/producer.py --> Redpanda topic wiki-ed
   - With two consumers in one group, each partition went to exactly one of them; when one was stopped, the group rebalanced and the other took over its partition from the last committed offset.
   - Parallelism is capped by the partition count: a 4th consumer on a 3-partition topic sits idle as a standby.
   - Offsets are auto-committed every few seconds, so after a crash some messages are read again (at-least-once delivery). Writes to Postgres must therefore be idempotent.
+- **Idempotent writes to Postgres** (`consumer/consumer.py`, `sql/001_create_wiki_edits.sql`):
+  - Primary key `event_id` = Wikimedia's `meta.id`; inserts use `ON CONFLICT (event_id) DO NOTHING`. The full event is kept in a `raw JSONB` column.
+  - Auto-commit is off. Each batch (up to 500 messages) is committed to Postgres first, then its offsets to Kafka. A crash between the two causes a re-read, which the primary key absorbs; the reverse order could skip events that never reached Postgres.
+  - Test: after loading all 3,638 messages, the group was rewound with `rpk group seek pg-writer --to start` and run again: 3,638 read, 0 new rows, table count still 3,638 (= 1,308 + 1,114 + 1,216 partition end offsets).
 - A 30-second run produced 1,366 messages, all delivered (partition high watermarks 537 / 446 / 383 sum to 1,366). The spread is roughly even because there are many distinct keys; the imbalance comes from hot keys, such as bots editing one page repeatedly.
 
 ## Run
@@ -51,6 +56,12 @@ docker exec -it redpanda rpk topic describe wiki-edits -p
 python consumer/consumer_preview.py                 # 20 messages as group wiki-preview
 python consumer/consumer_preview.py --group duo --max 0
 docker exec -it redpanda rpk group describe wiki-preview
+```
+Load into Postgres (Day 5):
+```
+Get-Content sql\001_create_wiki_edits.sql | docker exec -i wiki-postgres psql -U wiki -d wiki
+python consumer/consumer.py --stop-when-idle 10
+docker exec -it wiki-postgres psql -U wiki -d wiki -c "SELECT count(*) FROM wiki_edits;"
 ```
 Postgres (Day 4 onward): copy `.env.example` to `.env`, set a password, then `docker compose -f docker/docker-compose.yml up -d` starts `wiki-postgres` on port 5434.
 Redpanda Console: http://localhost:8085
