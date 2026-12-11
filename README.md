@@ -7,13 +7,14 @@ Streaming data pipeline on the live Wikimedia edit stream: a Kafka-compatible br
 - [x] Days 2-3: stream preview and Kafka producer
 - [x] Day 4: consumer groups and offsets (consumer/consumer_preview.py), Postgres service added
 - [x] Day 5: consumer into Postgres, idempotent (`consumer/consumer.py`, table `wiki_edits`)
-- [ ] Dead-letter topic and consumer in a container
+- [x] Day 6: dead-letter topic `wiki-edits-dlq`, consumer in a container with automatic restart
 - [ ] Spark Structured Streaming aggregations
 - [ ] Dashboard, tests, CI
 
 ## Architecture (so far)
 ```
-Wikimedia EventStreams (SSE) --> producer/producer.py --> Redpanda topic wiki-edits (3 partitions) --> consumer/consumer.py (group pg-writer) --> Postgres table wiki_edits
+Wikimedia EventStreams (SSE) --> producer/producer.py --> Redpanda topic wiki-edits (3 partitions) --> consumer/consumer.py (container wiki-consumer, group pg-writer) --> Postgres table wiki_edits
+                                                                                                     \--> bad events --> topic wiki-edits-dlq
 ```
 
 ## Data source
@@ -39,6 +40,8 @@ Wikimedia EventStreams (SSE) --> producer/producer.py --> Redpanda topic wiki-ed
   - Primary key `event_id` = Wikimedia's `meta.id`; inserts use `ON CONFLICT (event_id) DO NOTHING`. The full event is kept in a `raw JSONB` column.
   - Auto-commit is off. Each batch (up to 500 messages) is committed to Postgres first, then its offsets to Kafka. A crash between the two causes a re-read, which the primary key absorbs; the reverse order could skip events that never reached Postgres.
   - Test: after loading all 3,638 messages, the group was rewound with `rpk group seek pg-writer --to start` and run again: 3,638 read, 0 new rows, table count still 3,638 (= 1,308 + 1,114 + 1,216 partition end offsets).
+- **Dead-letter topic** (`wiki-edits-dlq`, 1 partition): an event that cannot be parsed is sent there with its original key and bytes, plus headers `error`, `source_topic`, `source_partition`, `source_offset`. The DLQ is flushed before offsets are committed. Crashing on a bad event would block the pipeline in a restart loop (poison pill); skipping it silently would lose it without a trace. Test: two empty messages produced to partition 1 (offsets 1745, 1746) landed in the DLQ with their error and origin, and the consumer kept running.
+- **Consumer in Docker** (`docker/Dockerfile.consumer`, service `consumer`): inside the compose network it uses `redpanda:9092` and `postgres:5432`, because `localhost` inside a container is the container itself; `localhost:19092` and `localhost:5434` are only the ports published to the host. `restart: unless-stopped` brings it back after a crash: after stopping its process, Docker restarted it (RestartCount 1) and it resumed from its committed offsets. SIGTERM is handled like Ctrl+C, so `docker stop` leaves the consumer group cleanly.
 - A 30-second run produced 1,366 messages, all delivered (partition high watermarks 537 / 446 / 383 sum to 1,366). The spread is roughly even because there are many distinct keys; the imbalance comes from hot keys, such as bots editing one page repeatedly.
 
 ## Run
@@ -57,7 +60,15 @@ python consumer/consumer_preview.py                 # 20 messages as group wiki-
 python consumer/consumer_preview.py --group duo --max 0
 docker exec -it redpanda rpk group describe wiki-preview
 ```
-Load into Postgres (Day 5):
+Consumer as a container (Day 6 onward):
+```
+docker exec -it redpanda rpk topic create wiki-edits-dlq --partitions 1
+docker compose -f docker/docker-compose.yml up -d --build consumer
+docker logs -f wiki-consumer
+docker exec -it redpanda rpk topic consume wiki-edits-dlq
+```
+
+Load into Postgres (Day 5, running the consumer on the host):
 ```
 Get-Content sql\001_create_wiki_edits.sql | docker exec -i wiki-postgres psql -U wiki -d wiki
 python consumer/consumer.py --stop-when-idle 10

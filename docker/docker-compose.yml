@@ -44,6 +44,23 @@ services:
       timeout: 3s
       retries: 10
 
+  consumer:
+    build:
+      context: ..                         # repo root, so the image can copy consumer/ and requirements.txt
+      dockerfile: docker/Dockerfile.consumer
+    container_name: wiki-consumer
+    env_file: ../.env
+    environment:                          # inside Docker the addresses differ from your laptop:
+      KAFKA_BOOTSTRAP: redpanda:9092      #   the INTERNAL listener, not localhost:19092
+      POSTGRES_HOST: postgres             #   the service name, not localhost
+      POSTGRES_PORT: "5432"               #   the container port, not the published 5434
+    depends_on:
+      redpanda:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped               # if it crashes or exits, Docker starts it again
+
 volumes:
   redpanda_data:
   pg_data:

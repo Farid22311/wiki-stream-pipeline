@@ -1,7 +1,8 @@
-"""Day 5: consume wiki-edits and write each event into Postgres, idempotently.
+"""Consume wiki-edits and write each event into Postgres, idempotently.
 
 Delivery: at-least-once from Kafka + idempotent insert (ON CONFLICT DO NOTHING)
 = every event stored exactly once, even if messages are read again.
+Events that cannot be parsed go to the dead-letter topic wiki-edits-dlq.
 
 Usage:
     python consumer/consumer.py                       # run until Ctrl+C
@@ -10,15 +11,27 @@ Usage:
 import argparse
 import json
 import os
+import signal
 import time
 from datetime import datetime, timezone
 
 import psycopg
 from psycopg.types.json import Jsonb
-from confluent_kafka import Consumer, KafkaError, KafkaException
+from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 from dotenv import load_dotenv
 
-load_dotenv()  # reads .env in the repo root
+load_dotenv()  # reads .env in the repo root (in Docker, compose passes the variables instead)
+
+DLQ_TOPIC = "wiki-edits-dlq"
+
+
+def handle_sigterm(signum, frame):
+    # `docker stop` sends SIGTERM. Turn it into the same clean shutdown as Ctrl+C,
+    # so the consumer leaves the group at once instead of the group waiting ~45 s for it.
+    raise KeyboardInterrupt
+
+
+signal.signal(signal.SIGTERM, handle_sigterm)
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--group", default="pg-writer")
@@ -54,13 +67,32 @@ def to_row(msg):
     )
 
 
+BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP", "localhost:19092")
+
 consumer = Consumer({
-    "bootstrap.servers": os.getenv("KAFKA_BOOTSTRAP", "localhost:19092"),
+    "bootstrap.servers": BOOTSTRAP,
     "group.id": args.group,
     "auto.offset.reset": "earliest",
     "enable.auto.commit": False,   # WE decide when the position is saved: only after Postgres has the rows
 })
 consumer.subscribe(["wiki-edits"])
+
+dlq = Producer({"bootstrap.servers": BOOTSTRAP, "enable.idempotence": True})
+
+
+def send_to_dlq(msg, exc):
+    """Park a bad message: original key and bytes untouched, the reason and origin in headers."""
+    dlq.produce(
+        DLQ_TOPIC,
+        key=msg.key(),
+        value=msg.value(),
+        headers={
+            "error": repr(exc)[:500],
+            "source_topic": msg.topic(),
+            "source_partition": str(msg.partition()),
+            "source_offset": str(msg.offset()),
+        },
+    )
 
 conn = psycopg.connect(
     host=os.getenv("POSTGRES_HOST", "localhost"),
@@ -87,8 +119,9 @@ try:
             try:
                 rows.append(to_row(msg))
             except (ValueError, KeyError, TypeError) as exc:
-                total_bad += 1  # Day 6: send these to a dead-letter topic instead of only counting
-                print(f"bad event at p{msg.partition()} offset {msg.offset()}: {exc!r}")
+                total_bad += 1
+                send_to_dlq(msg, exc)
+                print(f"bad event at p{msg.partition()} offset {msg.offset()} -> {DLQ_TOPIC}: {exc!r}")
 
         if real_msgs:
             last_message_at = time.monotonic()
@@ -100,6 +133,8 @@ try:
                 total_new += new_rows
             else:
                 new_rows = 0
+            if dlq.flush(10) > 0:                    # 1b) bad events are safe in the DLQ
+                raise RuntimeError("DLQ messages not delivered; not committing offsets")
             try:
                 consumer.commit(asynchronous=False)  # 2) only now save the Kafka position
             except KafkaException as exc:
@@ -114,5 +149,6 @@ except KeyboardInterrupt:
     pass
 finally:
     consumer.close()
+    dlq.flush(10)
     conn.close()
     print(f"done: {total_read} read, {total_new} new rows, {total_bad} bad")
