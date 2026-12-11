@@ -5,13 +5,14 @@ Streaming data pipeline on the live Wikimedia edit stream: a Kafka-compatible br
 ## Status
 - [x] Day 1: Redpanda broker and console via Docker Compose (images pinned)
 - [x] Days 2-3: stream preview and Kafka producer
-- [ ] Consumer into Postgres
+- [x] Day 4: consumer groups and offsets (consumer/consumer_preview.py), Postgres service added
+- [ ] Consumer into Postgres (idempotent upserts)
 - [ ] Spark Structured Streaming aggregations
 - [ ] Dashboard, tests, CI
 
 ## Architecture (so far)
 ```
-Wikimedia EventStreams (SSE) --> producer/producer.py --> Redpanda topic wiki-edits (3 partitions)
+Wikimedia EventStreams (SSE) --> producer/producer.py --> Redpanda topic wiki-edits (3 partitions) --> consumer group --> Postgres (next)
 ```
 
 ## Data source
@@ -27,6 +28,12 @@ Wikimedia EventStreams (SSE) --> producer/producer.py --> Redpanda topic wiki-ed
 
 ## Findings
 - Event timestamps arrive out of order (event time differs from arrival time); this matters later for windowed aggregations and watermarks.
+- **Consumer groups** (`consumer/consumer_preview.py`):
+  - A group saves (commits) its position per partition in the internal topic `__consumer_offsets`; a second run of the same group resumes where the first stopped, and a new group starts at offset 0 (`auto.offset.reset=earliest`).
+  - `rpk group describe` showed lag = log-end offset minus committed offset (for example 537 - 40 = 497 on partition 0); `-` means the group never read that partition.
+  - With two consumers in one group, each partition went to exactly one of them; when one was stopped, the group rebalanced and the other took over its partition from the last committed offset.
+  - Parallelism is capped by the partition count: a 4th consumer on a 3-partition topic sits idle as a standby.
+  - Offsets are auto-committed every few seconds, so after a crash some messages are read again (at-least-once delivery). Writes to Postgres must therefore be idempotent.
 - A 30-second run produced 1,366 messages, all delivered (partition high watermarks 537 / 446 / 383 sum to 1,366). The spread is roughly even because there are many distinct keys; the imbalance comes from hot keys, such as bots editing one page repeatedly.
 
 ## Run
@@ -40,5 +47,10 @@ pip install -r requirements.txt
 
 python producer/producer.py          # Ctrl+C to stop
 docker exec -it redpanda rpk topic describe wiki-edits -p
+
+python consumer/consumer_preview.py                 # 20 messages as group wiki-preview
+python consumer/consumer_preview.py --group duo --max 0
+docker exec -it redpanda rpk group describe wiki-preview
 ```
+Postgres (Day 4 onward): copy `.env.example` to `.env`, set a password, then `docker compose -f docker/docker-compose.yml up -d` starts `wiki-postgres` on port 5434.
 Redpanda Console: http://localhost:8085

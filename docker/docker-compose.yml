@@ -30,5 +30,20 @@ services:
     depends_on:
       - redpanda
 
+  postgres:
+    image: postgres:16   # same image as nyc-taxi-pipeline: no extra download
+    container_name: wiki-postgres
+    env_file: ../.env    # POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB
+    ports:
+      - "5434:5432"      # 5433 is taken by the taxi project's Postgres
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
 volumes:
   redpanda_data:
+  pg_data:
