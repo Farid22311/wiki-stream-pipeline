@@ -8,6 +8,7 @@ Streaming data pipeline on the live Wikimedia edit stream: a Kafka-compatible br
 - [x] Day 4: consumer groups and offsets (consumer/consumer_preview.py), Postgres service added
 - [x] Day 5: consumer into Postgres, idempotent (`consumer/consumer.py`, table `wiki_edits`)
 - [x] Day 6: dead-letter topic `wiki-edits-dlq`, consumer in a container with automatic restart
+- [x] Day 7: windows and lateness measured in SQL (`sql/queries/`), watermark chosen
 - [ ] Spark Structured Streaming aggregations
 - [ ] Dashboard, tests, CI
 
@@ -54,6 +55,10 @@ flowchart LR
   - Test: after loading all 3,638 messages, the group was rewound with `rpk group seek pg-writer --to start` and run again: 3,638 read, 0 new rows, table count still 3,638 (= 1,308 + 1,114 + 1,216 partition end offsets).
 - **Dead-letter topic** (`wiki-edits-dlq`, 1 partition): an event that cannot be parsed is sent there with its original key and bytes, plus headers `error`, `source_topic`, `source_partition`, `source_offset`. The DLQ is flushed before offsets are committed. Crashing on a bad event would block the pipeline in a restart loop (poison pill); skipping it silently would lose it without a trace. Test: two empty messages produced to partition 1 (offsets 1745, 1746) landed in the DLQ with their error and origin, and the consumer kept running.
 - **Consumer in Docker** (`docker/Dockerfile.consumer`, service `consumer`): inside the compose network it uses `redpanda:9092` and `postgres:5432`, because `localhost` inside a container is the container itself; `localhost:19092` and `localhost:5434` are only the ports published to the host. `restart: unless-stopped` brings it back after a crash: after stopping its process, Docker restarted it (RestartCount 1) and it resumed from its committed offsets. SIGTERM is handled like Ctrl+C, so `docker stop` leaves the consumer group cleanly.
+- **Windows and lateness** (`sql/queries/q01_edits_per_minute.sql`, `q02_lateness.sql`, on 5,737 events):
+  - 1-minute tumbling windows by event time: bots make 37-50% of edits. A window at the edge of a run is partial (13:10 held 1 edit because the producer started at 13:10:59), which is the same problem a streaming job has before a window is final.
+  - Lateness, measured per partition in arrival (offset) order against the newest event time already seen: 41.2% of events arrive out of order, but p50 = 0 s, p99 = 7 s, p99.9 = 18 s, worst = 45 s.
+  - Watermark choice: **30 seconds**. It covers p99.9 (18 s); only extreme outliers like the 45 s event would be dropped, and each window's final count is ready 30 s after the minute ends. A 0 s watermark would drop all 41% out-of-order events; 1 minute would catch everything seen but delay every result and hold more state. Events later than the watermark are dropped from the streaming count; the raw rows in Postgres still allow an exact recount later.
 - A 30-second run produced 1,366 messages, all delivered (partition high watermarks 537 / 446 / 383 sum to 1,366). The spread is roughly even because there are many distinct keys; the imbalance comes from hot keys, such as bots editing one page repeatedly.
 
 ## Run
@@ -78,6 +83,12 @@ docker exec -it redpanda rpk topic create wiki-edits-dlq --partitions 1
 docker compose -f docker/docker-compose.yml up -d --build consumer
 docker logs -f wiki-consumer
 docker exec -it redpanda rpk topic consume wiki-edits-dlq
+```
+
+Analytical queries (Day 7):
+```
+Get-Content sql\queries\q01_edits_per_minute.sql | docker exec -i wiki-postgres psql -U wiki -d wiki
+Get-Content sql\queries\q02_lateness.sql | docker exec -i wiki-postgres psql -U wiki -d wiki
 ```
 
 Load into Postgres (Day 5, running the consumer on the host):
