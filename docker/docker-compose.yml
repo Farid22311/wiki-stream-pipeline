@@ -61,6 +61,30 @@ services:
         condition: service_healthy
     restart: unless-stopped               # if it crashes or exits, Docker starts it again
 
+  spark-stream:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.spark
+    container_name: wiki-spark
+    env_file: ../.env
+    environment:
+      KAFKA_BOOTSTRAP: redpanda:9092
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+    volumes:
+      - ../spark_jobs:/app/spark_jobs     # edit the job on Windows, no rebuild needed
+      - spark_checkpoints:/app/checkpoints # where the stream is up to: survives restarts
+      - ivy_cache:/ivy                     # downloaded Kafka connector jars: fetched once
+    command: ["python", "spark_jobs/stream_edits_per_minute.py"]
+    depends_on:
+      redpanda:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    profiles: ["spark"]                    # not started by a plain `up -d`
+
 volumes:
   redpanda_data:
   pg_data:
+  spark_checkpoints:
+  ivy_cache:

@@ -1,0 +1,8 @@
+# Same recipe as nyc-taxi-pipeline: slim Python + a Java runtime (Spark runs on the JVM) + PySpark.
+FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends default-jre-headless \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY requirements-spark.txt .
+RUN pip install --no-cache-dir -r requirements-spark.txt
+ENV PYTHONUNBUFFERED=1

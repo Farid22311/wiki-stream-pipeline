@@ -9,7 +9,7 @@ Streaming data pipeline on the live Wikimedia edit stream: a Kafka-compatible br
 - [x] Day 5: consumer into Postgres, idempotent (`consumer/consumer.py`, table `wiki_edits`)
 - [x] Day 6: dead-letter topic `wiki-edits-dlq`, consumer in a container with automatic restart
 - [x] Day 7: windows and lateness measured in SQL (`sql/queries/`), watermark chosen
-- [ ] Spark Structured Streaming aggregations
+- [x] Day 8: Spark Structured Streaming, edits per minute with a 30 s watermark (`spark_jobs/stream_edits_per_minute.py`)
 - [ ] Dashboard, tests, CI
 
 ## Architecture
@@ -28,6 +28,10 @@ flowchart LR
     topic --> cons
     cons -->|"insert ON CONFLICT DO NOTHING,<br/>then commit offsets"| pg
     cons -.->|unparseable events| dlq
+    spark["spark_jobs/stream_edits_per_minute.py<br/>Spark Structured Streaming<br/>1-min windows, 30 s watermark"]
+    agg[("Postgres<br/>table wiki_edits_per_minute")]
+    topic --> spark
+    spark -->|"closed windows,<br/>upsert on window_start"| agg
 ```
 
 ## Data source
@@ -59,6 +63,10 @@ flowchart LR
   - 1-minute tumbling windows by event time: bots make 37-50% of edits. A window at the edge of a run is partial (13:10 held 1 edit because the producer started at 13:10:59), which is the same problem a streaming job has before a window is final.
   - Lateness, measured per partition in arrival (offset) order against the newest event time already seen: 41.2% of events arrive out of order, but p50 = 0 s, p99 = 7 s, p99.9 = 18 s, worst = 45 s.
   - Watermark choice: **30 seconds**. It covers p99.9 (18 s); only extreme outliers like the 45 s event would be dropped, and each window's final count is ready 30 s after the minute ends. A 0 s watermark would drop all 41% out-of-order events; 1 minute would catch everything seen but delay every result and hold more state. Events later than the watermark are dropped from the streaming count; the raw rows in Postgres still allow an exact recount later.
+- **Spark Structured Streaming** (`spark_jobs/stream_edits_per_minute.py`, container `wiki-spark`, compose profile `spark`): reads `wiki-edits` directly, counts `edit`/`new` events per 1-minute tumbling window on event time (total, bots, humans) with a 30-second watermark, and writes each window once it is closed (`outputMode("append")`) through `foreachBatch`, upserting on `window_start`.
+  - Check against a batch recount from the raw table (`sql/queries/q03_spark_vs_sql.sql`): all 9 windows matched exactly (`missing_in_spark = 0`), so the 30 s watermark dropped no events.
+  - A window is written only when an event at least 30 s past its end has arrived, so results appear 30-40 s after each minute (plus up to the 10 s trigger). When the stream goes quiet the watermark stops moving, and the last window stays open until new data arrives.
+  - The job does not use a consumer group: its Kafka offsets and the state of open windows live in the checkpoint (`spark_checkpoints` volume). Deleting it makes the job start over from the earliest offset and recompute every window; the upsert on `window_start` keeps that from creating duplicates.
 - A 30-second run produced 1,366 messages, all delivered (partition high watermarks 537 / 446 / 383 sum to 1,366). The spread is roughly even because there are many distinct keys; the imbalance comes from hot keys, such as bots editing one page repeatedly.
 
 ## Run
@@ -83,6 +91,14 @@ docker exec -it redpanda rpk topic create wiki-edits-dlq --partitions 1
 docker compose -f docker/docker-compose.yml up -d --build consumer
 docker logs -f wiki-consumer
 docker exec -it redpanda rpk topic consume wiki-edits-dlq
+```
+
+Spark streaming job (Day 8):
+```
+Get-Content sql\002_create_edits_per_minute.sql | docker exec -i wiki-postgres psql -U wiki -d wiki
+docker compose -f docker/docker-compose.yml --profile spark up -d --build spark-stream
+docker logs -f wiki-spark
+Get-Content sql\queries\q03_spark_vs_sql.sql | docker exec -i wiki-postgres psql -U wiki -d wiki
 ```
 
 Analytical queries (Day 7):
