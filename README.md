@@ -1,5 +1,7 @@
 # wiki-stream-pipeline
 
+[![CI](https://github.com/Farid22311/wiki-stream-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/Farid22311/wiki-stream-pipeline/actions/workflows/ci.yml)
+
 Streaming data pipeline on the live Wikimedia edit stream: a Kafka-compatible broker (Redpanda), Python producer and consumer, Spark Structured Streaming, Postgres, and a live dashboard. Companion to [nyc-taxi-pipeline](https://github.com/Farid22311/nyc-taxi-pipeline), which covers batch processing.
 
 ## Status
@@ -11,7 +13,7 @@ Streaming data pipeline on the live Wikimedia edit stream: a Kafka-compatible br
 - [x] Day 7: windows and lateness measured in SQL (`sql/queries/`), watermark chosen
 - [x] Day 8: Spark Structured Streaming, edits per minute with a 30 s watermark (`spark_jobs/stream_edits_per_minute.py`)
 - [x] Day 9: live Grafana dashboard, producer in a container (whole pipeline starts with Docker Compose)
-- [ ] Tests, CI, v1.0
+- [x] Day 10: pytest tests, GitHub Actions CI, v1.0 release
 
 ## Architecture
 
@@ -76,6 +78,20 @@ flowchart LR
 - **Dashboard** (Grafana, `docker/grafana/`): the data source and the dashboard are provisioned from files at startup, so nothing is clicked together by hand and the dashboard is version-controlled. Panels: events stored, seconds since the last stored event (freshness of the consumer path), bot share and edits in the last closed minute (from Spark), edits per minute stacked bots vs humans, top 10 wikis and events by type. Refresh every 10 s. In a live run the stream carried about 1,100 edits a minute, 47% of them by bots, with commonswiki the busiest wiki and `edit` and `categorize` the main event types. Spark's bars lag 30-40 s behind the clock because each minute is written only when the watermark closes it.
 - **Producer in a container** (`docker/Dockerfile.producer`, profile `live`, `restart: unless-stopped`): a dropped connection to Wikimedia ends the process and Docker restarts it. It reuses the consumer image's layers (same base and requirements).
 - A 30-second run produced 1,366 messages, all delivered (partition high watermarks 537 / 446 / 383 sum to 1,366). The spread is roughly even because there are many distinct keys; the imbalance comes from hot keys, such as bots editing one page repeatedly.
+
+## Tests
+```
+pip install -r requirements.txt -r requirements-dev.txt
+pytest -v
+```
+16 tests in `tests/`, run by GitHub Actions on every push (`.github/workflows/ci.yml`, two jobs):
+- **Producer** (`test_producer.py`): only `data:` lines of the event stream are parsed; canary events are detected; the key is `wiki:title`, and the same title on two wikis gives two keys.
+- **Consumer** (`test_consumer.py`): an event becomes a full row with a UTC timestamp and the raw JSON kept; events without `length` get NULL lengths; empty messages, invalid JSON, a missing `meta.id` or `wiki`, and a non-numeric timestamp all raise the errors the consumer routes to the dead-letter topic.
+- **Spark** (`test_spark_windows.py`): the streaming job's window logic on a small batch DataFrame: events are counted per minute and split by bot, non-edit types and unparseable messages are ignored, and windows come back in UTC. Skipped locally when PySpark is not installed; always run in CI with Java 21.
+
+The Spark test caught a real bug: `collect()` returns naive datetimes in the machine's local time zone, so on a machine set to Cairo time every window would have been stored 2 hours off. The job now converts through epoch seconds and always writes UTC.
+
+The scripts keep their logic in small functions (`parse_sse_line`, `make_key`, `to_row`, `parse_events`, `edits_per_minute`, `closed_windows`) and only connect to Kafka or Postgres inside `main()`, so tests import them without any running services.
 
 ## Run the whole pipeline
 ```
