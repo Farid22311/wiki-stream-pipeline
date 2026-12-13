@@ -1,0 +1,15 @@
+# Created automatically when Grafana starts. Credentials come from .env via the container environment.
+apiVersion: 1
+datasources:
+  - name: wiki-postgres
+    uid: wiki-postgres
+    type: grafana-postgresql-datasource
+    url: postgres:5432                  # service name + container port (inside the compose network)
+    user: ${POSTGRES_USER}
+    isDefault: true
+    jsonData:
+      database: ${POSTGRES_DB}
+      sslmode: disable
+      postgresVersion: 1600
+    secureJsonData:
+      password: ${POSTGRES_PASSWORD}

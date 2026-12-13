@@ -83,6 +83,36 @@ services:
         condition: service_healthy
     profiles: ["spark"]                    # not started by a plain `up -d`
 
+  producer:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.producer
+    container_name: wiki-producer
+    environment:
+      KAFKA_BOOTSTRAP: redpanda:9092
+    depends_on:
+      redpanda:
+        condition: service_started
+    restart: unless-stopped                # a dropped stream connection = exit = restart
+    profiles: ["live"]                     # runs only when asked: it fills disk while it runs
+
+  grafana:
+    image: grafana/grafana:latest          # pin after first run
+    container_name: wiki-grafana
+    env_file: ../.env                      # POSTGRES_* for the provisioned data source
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"    # open the dashboard without logging in (local only)
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/wiki-stream.json
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro   # data source + dashboard, created at startup
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
 volumes:
   redpanda_data:
   pg_data:

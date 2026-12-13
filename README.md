@@ -10,14 +10,15 @@ Streaming data pipeline on the live Wikimedia edit stream: a Kafka-compatible br
 - [x] Day 6: dead-letter topic `wiki-edits-dlq`, consumer in a container with automatic restart
 - [x] Day 7: windows and lateness measured in SQL (`sql/queries/`), watermark chosen
 - [x] Day 8: Spark Structured Streaming, edits per minute with a 30 s watermark (`spark_jobs/stream_edits_per_minute.py`)
-- [ ] Dashboard, tests, CI
+- [x] Day 9: live Grafana dashboard, producer in a container (whole pipeline starts with Docker Compose)
+- [ ] Tests, CI, v1.0
 
 ## Architecture
 
 ```mermaid
 flowchart LR
     src["Wikimedia EventStreams<br/>(Server-Sent Events)"]
-    prod["producer/producer.py<br/>key = wiki:title"]
+    prod["producer/producer.py<br/>container wiki-producer<br/>key = wiki:title"]
     topic[("Redpanda topic<br/>wiki-edits<br/>3 partitions")]
     cons["consumer/consumer.py<br/>container wiki-consumer<br/>group pg-writer"]
     pg[("Postgres<br/>table wiki_edits")]
@@ -32,7 +33,12 @@ flowchart LR
     agg[("Postgres<br/>table wiki_edits_per_minute")]
     topic --> spark
     spark -->|"closed windows,<br/>upsert on window_start"| agg
+    graf["Grafana dashboard<br/>localhost:3000"]
+    agg --> graf
+    pg --> graf
 ```
+
+![Live Grafana dashboard](docs/images/dashboard.png)
 
 ## Data source
 [Wikimedia EventStreams](https://stream.wikimedia.org/v2/stream/recentchange) `recentchange`: every edit, page creation, categorization and log action across all Wikimedia wikis, as Server-Sent Events. No account or API key; a descriptive User-Agent header is required.
@@ -67,9 +73,23 @@ flowchart LR
   - Check against a batch recount from the raw table (`sql/queries/q03_spark_vs_sql.sql`): all 9 windows matched exactly (`missing_in_spark = 0`), so the 30 s watermark dropped no events.
   - A window is written only when an event at least 30 s past its end has arrived, so results appear 30-40 s after each minute (plus up to the 10 s trigger). When the stream goes quiet the watermark stops moving, and the last window stays open until new data arrives.
   - The job does not use a consumer group: its Kafka offsets and the state of open windows live in the checkpoint (`spark_checkpoints` volume). Deleting it makes the job start over from the earliest offset and recompute every window; the upsert on `window_start` keeps that from creating duplicates.
+- **Dashboard** (Grafana, `docker/grafana/`): the data source and the dashboard are provisioned from files at startup, so nothing is clicked together by hand and the dashboard is version-controlled. Panels: events stored, seconds since the last stored event (freshness of the consumer path), bot share and edits in the last closed minute (from Spark), edits per minute stacked bots vs humans, top 10 wikis and events by type. Refresh every 10 s. In a live run the stream carried about 1,100 edits a minute, 47% of them by bots, with commonswiki the busiest wiki and `edit` and `categorize` the main event types. Spark's bars lag 30-40 s behind the clock because each minute is written only when the watermark closes it.
+- **Producer in a container** (`docker/Dockerfile.producer`, profile `live`, `restart: unless-stopped`): a dropped connection to Wikimedia ends the process and Docker restarts it. It reuses the consumer image's layers (same base and requirements).
 - A 30-second run produced 1,366 messages, all delivered (partition high watermarks 537 / 446 / 383 sum to 1,366). The spread is roughly even because there are many distinct keys; the imbalance comes from hot keys, such as bots editing one page repeatedly.
 
-## Run
+## Run the whole pipeline
+```
+copy .env.example .env      # then set a password
+docker compose -f docker/docker-compose.yml up -d
+Get-Content sql\001_create_wiki_edits.sql | docker exec -i wiki-postgres psql -U wiki -d wiki
+Get-Content sql\002_create_edits_per_minute.sql | docker exec -i wiki-postgres psql -U wiki -d wiki
+docker exec -it redpanda rpk topic create wiki-edits --partitions 3
+docker exec -it redpanda rpk topic create wiki-edits-dlq --partitions 1
+docker compose -f docker/docker-compose.yml --profile spark --profile live up -d --build
+```
+Dashboard: http://localhost:3000 (opens without login). Stop the live stream with `docker stop wiki-producer wiki-spark`; the producer fills disk while it runs.
+
+## Run step by step
 ```
 docker compose -f docker/docker-compose.yml up -d
 docker exec -it redpanda rpk topic create wiki-edits --partitions 3

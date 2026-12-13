@@ -1,4 +1,7 @@
 import json
+import os
+import signal
+
 import requests
 from confluent_kafka import Producer
 
@@ -6,8 +9,17 @@ URL = "https://stream.wikimedia.org/v2/stream/recentchange"
 HEADERS = {"User-Agent": "wiki-stream-pipeline/0.1 (github.com/Farid22311)"}
 TOPIC = "wiki-edits"
 
+
+def handle_sigterm(signum, frame):
+    # `docker stop` sends SIGTERM: shut down like Ctrl+C so the buffer is flushed
+    raise KeyboardInterrupt
+
+
+signal.signal(signal.SIGTERM, handle_sigterm)
+
 producer = Producer({
-    "bootstrap.servers": "localhost:19092",  # the EXTERNAL listener (your script runs on Windows)
+    # localhost:19092 = the external listener (script on Windows); the container sets redpanda:9092
+    "bootstrap.servers": os.getenv("KAFKA_BOOTSTRAP", "localhost:19092"),
     "enable.idempotence": True,               # broker drops duplicates if the client retries
     "linger.ms": 50,                          # wait up to 50 ms to batch messages
 })
